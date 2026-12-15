@@ -360,7 +360,7 @@ static void get_chain_data(proxy_data * pd, unsigned int *proxy_count, chain_typ
 					goto set_type;
 				}
 
-				int ret = sscanf(buff, "%s %s %d %s %s", type, host, &port_n, pd[count].user, pd[count].pass);
+				int ret = sscanf(buff, "%s %s %d %255s %255s", type, host, &port_n, pd[count].user, pd[count].pass);
 				if(ret < 3 || ret == EOF) {
 					if(!proxy_from_string(buff, type, host, &port_n, pd[count].user, pd[count].pass)) {
 						inv:
