@@ -32,6 +32,8 @@
 #include <arpa/inet.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -40,6 +42,7 @@
 #include "core.h"
 #include "common.h"
 #include "rdns.h"
+#include "mutex.h"
 
 #undef 		satosin
 #define     satosin(x)      ((struct sockaddr_in *) &(x))
@@ -59,6 +62,8 @@ close_t true_close;
 close_range_t true_close_range;
 connect_t true_connect;
 setsockopt_t true_setsockopt;
+getsockname_t true_getsockname;
+getsockname_t true_getpeername;
 gethostbyname_t true_gethostbyname;
 getaddrinfo_t true_getaddrinfo;
 freeaddrinfo_t true_freeaddrinfo;
@@ -698,6 +703,96 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
 	return res;
 }
 
+/* when the first proxy is an AF_UNIX socket, connect_proxy_chain() dup2()s
+   it over the application's TCP socket, so that getpeername() and
+   getsockname() would return an AF_UNIX address, which programs do not
+   expect (e.g. perl's LWP: "getnameinfo - ai_family not supported").
+   the destination the application connected to is kept here, per fd, and
+   returned by getpeername(); getsockname() returns the any address of the
+   same family. an entry is only used while the fd is still connected to the
+   unix: proxy, so that stale entries (fd closed and reused) do no harm. */
+struct unix_sock {
+	int fd;
+	socklen_t len;
+	struct sockaddr_storage peer;
+};
+static struct unix_sock *unix_socks;
+static size_t unix_socks_count;
+static pthread_mutex_t unix_socks_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void unix_sock_add(int fd, const struct sockaddr *addr, socklen_t len) {
+	size_t i;
+	if(len > sizeof(struct sockaddr_storage)) return;
+	MUTEX_LOCK(&unix_socks_lock);
+	for(i = 0; i < unix_socks_count && unix_socks[i].fd != fd; i++);
+	if(i == unix_socks_count) {
+		struct unix_sock *p = realloc(unix_socks, (i + 1) * sizeof(*p));
+		if(!p) goto out;
+		unix_socks = p;
+		unix_socks_count++;
+	}
+	unix_socks[i].fd = fd;
+	unix_socks[i].len = len;
+	memcpy(&unix_socks[i].peer, addr, len);
+out:
+	MUTEX_UNLOCK(&unix_socks_lock);
+}
+
+/* copies the destination of fd to peer if fd is connected to the unix: proxy */
+static int unix_sock_get(int fd, struct sockaddr_storage *peer, socklen_t *len) {
+	struct sockaddr_un un;
+	socklen_t unlen = sizeof(un);
+	size_t i;
+	int found = 0;
+	if(!proxychains_pd[0].unix_path) return 0;
+	if(true_getpeername(fd, (struct sockaddr *) &un, &unlen) || un.sun_family != AF_UNIX ||
+	   unlen <= offsetof(struct sockaddr_un, sun_path) ||
+	   strncmp(un.sun_path, proxychains_pd[0].unix_path, sizeof(un.sun_path)))
+		return 0;
+	MUTEX_LOCK(&unix_socks_lock);
+	for(i = 0; i < unix_socks_count; i++)
+		if(unix_socks[i].fd == fd) {
+			*len = unix_socks[i].len;
+			memcpy(peer, &unix_socks[i].peer, *len);
+			found = 1;
+			break;
+		}
+	MUTEX_UNLOCK(&unix_socks_lock);
+	return found;
+}
+
+static int unix_sock_copy(const struct sockaddr_storage *ss, socklen_t sslen,
+                          struct sockaddr *addr, socklen_t *addrlen) {
+	memcpy(addr, ss, *addrlen < sslen ? *addrlen : sslen);
+	*addrlen = sslen;
+	return 0;
+}
+
+HOOKFUNC(int, getpeername, int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+	INIT();
+	PFUNC();
+	struct sockaddr_storage ss;
+	socklen_t sslen;
+	if(!addr || !addrlen || !unix_sock_get(sockfd, &ss, &sslen))
+		return true_getpeername(sockfd, addr, addrlen);
+	return unix_sock_copy(&ss, sslen, addr, addrlen);
+}
+
+HOOKFUNC(int, getsockname, int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+	INIT();
+	PFUNC();
+	struct sockaddr_storage ss;
+	socklen_t sslen;
+	sa_family_t fam;
+	if(!addr || !addrlen || !unix_sock_get(sockfd, &ss, &sslen))
+		return true_getsockname(sockfd, addr, addrlen);
+	fam = ss.ss_family;
+	memset(&ss, 0, sizeof(ss));
+	ss.ss_family = fam;
+	sslen = fam == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+	return unix_sock_copy(&ss, sslen, addr, addrlen);
+}
+
 HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) {
 	INIT();
 	PFUNC();
@@ -795,6 +890,8 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 	fcntl(sock, F_SETFL, flags);
 	if(ret != SUCCESS)
 		errno = ECONNREFUSED;
+	else if(proxychains_pd[0].unix_path)
+		unix_sock_add(sock, addr, len);
 	return ret;
 }
 
@@ -947,7 +1044,7 @@ HOOKFUNC(int, setsockopt, int sockfd, int level, int optname,
 		struct sockaddr_storage ss;
 		socklen_t sslen = sizeof(ss);
 		int saved_errno = errno;
-		if(!getsockname(sockfd, (struct sockaddr *) &ss, &sslen) && ss.ss_family == AF_UNIX) {
+		if(!true_getsockname(sockfd, (struct sockaddr *) &ss, &sslen) && ss.ss_family == AF_UNIX) {
 			PDEBUG("ignoring setsockopt(%d, %d) on AF_UNIX socket %d\n", level, optname, sockfd);
 			return 0;
 		}
@@ -969,6 +1066,8 @@ static void setup_hooks(void) {
 	SETUP_SYM(connect);
 	SETUP_SYM(sendto);
 	SETUP_SYM(setsockopt);
+	SETUP_SYM(getsockname);
+	SETUP_SYM(getpeername);
 	SETUP_SYM(gethostbyname);
 	SETUP_SYM(getaddrinfo);
 	SETUP_SYM(freeaddrinfo);
@@ -991,6 +1090,8 @@ static void setup_hooks(void) {
 DYLD_HOOK(connect);
 DYLD_HOOK(sendto);
 DYLD_HOOK(setsockopt);
+DYLD_HOOK(getsockname);
+DYLD_HOOK(getpeername);
 DYLD_HOOK(gethostbyname);
 DYLD_HOOK(getaddrinfo);
 DYLD_HOOK(freeaddrinfo);
