@@ -710,30 +710,34 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
    the destination the application connected to is kept here, per fd, and
    returned by getpeername(); getsockname() returns the any address of the
    same family. an entry is only used while the fd is still connected to the
-   unix: proxy, so that stale entries (fd closed and reused) do no harm. */
+   unix: proxy, so that stale entries (fd closed and reused) do no harm.
+   the table is indexed by fd: it never holds more entries than the highest
+   fd connected through the proxy, and each access is O(1). */
 struct unix_sock {
-	int fd;
-	socklen_t len;
-	struct sockaddr_storage peer;
+	socklen_t len; /* 0: no entry */
+	union {
+		struct sockaddr_in v4;
+		struct sockaddr_in6 v6;
+	} peer;
 };
 static struct unix_sock *unix_socks;
-static size_t unix_socks_count;
+static size_t unix_socks_size;
 static pthread_mutex_t unix_socks_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void unix_sock_add(int fd, const struct sockaddr *addr, socklen_t len) {
-	size_t i;
-	if(len > sizeof(struct sockaddr_storage)) return;
+	if(fd < 0 || !len || len > sizeof(unix_socks[0].peer)) return;
 	MUTEX_LOCK(&unix_socks_lock);
-	for(i = 0; i < unix_socks_count && unix_socks[i].fd != fd; i++);
-	if(i == unix_socks_count) {
-		struct unix_sock *p = realloc(unix_socks, (i + 1) * sizeof(*p));
+	if((size_t) fd >= unix_socks_size) {
+		size_t size = unix_socks_size ? unix_socks_size : 64;
+		while(size <= (size_t) fd) size *= 2;
+		struct unix_sock *p = realloc(unix_socks, size * sizeof(*p));
 		if(!p) goto out;
+		memset(p + unix_socks_size, 0, (size - unix_socks_size) * sizeof(*p));
 		unix_socks = p;
-		unix_socks_count++;
+		unix_socks_size = size;
 	}
-	unix_socks[i].fd = fd;
-	unix_socks[i].len = len;
-	memcpy(&unix_socks[i].peer, addr, len);
+	unix_socks[fd].len = len;
+	memcpy(&unix_socks[fd].peer, addr, len);
 out:
 	MUTEX_UNLOCK(&unix_socks_lock);
 }
@@ -742,21 +746,19 @@ out:
 static int unix_sock_get(int fd, struct sockaddr_storage *peer, socklen_t *len) {
 	struct sockaddr_un un;
 	socklen_t unlen = sizeof(un);
-	size_t i;
 	int found = 0;
-	if(!proxychains_pd[0].unix_path) return 0;
+	if(!proxychains_pd[0].unix_path || fd < 0) return 0;
+	/* only sockets connected to the proxy take the lock */
 	if(true_getpeername(fd, (struct sockaddr *) &un, &unlen) || un.sun_family != AF_UNIX ||
 	   unlen <= offsetof(struct sockaddr_un, sun_path) ||
 	   strncmp(un.sun_path, proxychains_pd[0].unix_path, sizeof(un.sun_path)))
 		return 0;
 	MUTEX_LOCK(&unix_socks_lock);
-	for(i = 0; i < unix_socks_count; i++)
-		if(unix_socks[i].fd == fd) {
-			*len = unix_socks[i].len;
-			memcpy(peer, &unix_socks[i].peer, *len);
-			found = 1;
-			break;
-		}
+	if((size_t) fd < unix_socks_size && unix_socks[fd].len) {
+		*len = unix_socks[fd].len;
+		memcpy(peer, &unix_socks[fd].peer, *len);
+		found = 1;
+	}
 	MUTEX_UNLOCK(&unix_socks_lock);
 	return found;
 }
