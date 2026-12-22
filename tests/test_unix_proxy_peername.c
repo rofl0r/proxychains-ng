@@ -16,12 +16,17 @@
  *     [ProxyList]
  *     socks5 unix:/tmp/socks.sock
  * and run
- *     proxychains4 -f unix.conf ./test_unix_proxy_peername example.com 80
+ *     proxychains4 -f unix.conf ./test_unix_proxy_peername example.com 80 [/tmp/socks.sock]
  *
  * expected: getpeername() and getsockname() return an address of the family
  * passed to connect(), and getnameinfo() works on both; with a unix: proxy,
  * getpeername() gives back the address passed to connect(). a direct run
  * and a run with a TCP proxy must pass as well.
+ *
+ * with the path of the proxy's socket as third argument, the fd is then
+ * reused for a connection of the application itself to that socket: its
+ * getpeername() must give the real AF_UNIX address, not the one recorded
+ * for the previous socket of that fd.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +36,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/un.h>
 #include <netdb.h>
 
 static int failed;
@@ -56,7 +62,7 @@ int main(int argc, char *argv[])
 	int fd, ret;
 
 	if (argc < 3) {
-		printf("Usage: %s host port\n", argv[0]);
+		printf("Usage: %s host port [unix_proxy_path]\n", argv[0]);
 		return 1;
 	}
 
@@ -104,5 +110,20 @@ int main(int argc, char *argv[])
 
 	close(fd);
 	freeaddrinfo(res);
+
+	if (argc > 3) {
+		struct sockaddr_un un = { .sun_family = AF_UNIX };
+		int fd2 = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd2 < 0) { perror("socket"); return 1; }
+		snprintf(un.sun_path, sizeof(un.sun_path), "%s", argv[3]);
+		if (connect(fd2, (struct sockaddr *) &un, sizeof(un)) < 0) { perror("connect"); return 1; }
+		printf("INFO: own connection to %s on fd %d (previous socket: fd %d)\n", argv[3], fd2, fd);
+		sslen = sizeof(ss);
+		ret = getpeername(fd2, (struct sockaddr *) &ss, &sslen);
+		snprintf(msg, sizeof(msg), "getpeername() on it returns %s (%s)", ret ? "an error" : "0", family(ss.ss_family));
+		check(ret == 0 && ss.ss_family == AF_UNIX, msg);
+		close(fd2);
+	}
+
 	return failed;
 }
