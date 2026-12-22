@@ -104,6 +104,7 @@ typedef int (*close_t)(int);
 typedef int (*close_range_t)(unsigned, unsigned, int);
 typedef int (*connect_t)(int, const struct sockaddr *, socklen_t);
 typedef int (*setsockopt_t)(int, int, int, const void *, socklen_t);
+typedef int (*getsockname_t)(int, struct sockaddr *, socklen_t *);
 typedef struct hostent* (*gethostbyname_t)(const char *);
 typedef void (*freeaddrinfo_t)(struct addrinfo *);
 typedef struct hostent *(*gethostbyaddr_t) (const void *, socklen_t, int);
