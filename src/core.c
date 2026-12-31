@@ -71,10 +71,10 @@ static int poll_retry(struct pollfd *fds, nfds_t nfsd, int timeout) {
 	return ret;
 }
 
-static void encode_base_64(char *src, char *dest, int max_len) {
+static void encode_base_64(unsigned char *src, char *dest, int max_len) {
 	static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	int n, l, i;
-	l = strlen(src);
+	l = strlen((char *) src);
 	max_len = (max_len - 1) / 4;
 	for(i = 0; i < max_len; i++, src += 3, l -= 3) {
 		switch (l) {
@@ -244,7 +244,7 @@ static int tunnel_to(int sock, ip_type ip, unsigned short port, proxy_type pt, c
 			char dst[(4 * HTTP_AUTH_MAX)];
 			if(ulen) {
 				snprintf(src, sizeof(src), "%s:%s", user, pass);
-				encode_base_64(src, dst, sizeof(dst));
+				encode_base_64((unsigned char *) src, dst, sizeof(dst));
 			} else dst[0] = 0;
 
 			uint16_t hs_port = ntohs(port);
