@@ -59,9 +59,13 @@ int hostsreader_get(struct hostsreader *ctx, char* buf, size_t bufsize) {
 			p++;
 			l--;
 		}
-		if(!l || !*p) continue;
-		*p = 0;
-		ctx->rest = p + 1;
+		if(!l) continue;
+		if(*p) {
+			*p = 0;
+			ctx->rest = p + 1;
+		} else {
+			ctx->rest = 0;
+		}
 		if(pc_isnumericipv4(ctx->ip)) return 1;
 	}
 }
